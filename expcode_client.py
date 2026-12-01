@@ -268,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
     def _get(self, u):
         p, app = u.path, self.app
         if p == "/healthz":
-            return self.send(200, {"ok": True, "client": True, "server": app.remote.url})
+            return self.send(200, {"ok": True, "client": True, "name": app.name})
         if p == PREFIX + "/session":
             # signed in by the connector's token: the page shows no Sign out
             st, js = self._remote_json(p)
@@ -607,15 +607,42 @@ def ask_token(a, accepted):
 
 
 # ------------------------------------------------------------------------ run
-def already_running(port):
-    """True if an expcode client answers on 127.0.0.1:port."""
+def running_connector(port):
+    """The profile name of the expcode connector on 127.0.0.1:port ("" for one started with
+    --server), or None if what holds the port is not a connector."""
     try:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         c.request("GET", "/healthz", headers={"Host": "127.0.0.1:%d" % port})
         r = c.getresponse()
-        return r.status == 200 and json.loads(r.read()).get("client") is True
-    except (OSError, ValueError, http.client.HTTPException):
-        return False
+        js = json.loads(r.read())
+        if r.status == 200 and js.get("client") is True:
+            return js.get("name") or ""
+    except (OSError, ValueError, http.client.HTTPException, AttributeError):
+        pass
+    return None
+
+
+def listen(a, remote, name, hint):
+    """The proxy on --port; when that is taken by ANOTHER profile's connector (or anything else)
+    and --port was not given, on the next free port. -> (httpd, None) or (None, url of this same
+    profile's running connector)."""
+    port = a.port or DEFAULT_PORT
+    tries = [port] if a.port else range(port, port + 20)
+    for p in tries:
+        try:
+            httpd = make_proxy(remote, a.host, p, name, hint=hint)
+            if p != port:
+                held = running_connector(port)
+                log.info("port %d is taken by %s; using %d", port, "another program" if held is None
+                         else "the %s connector" % (held or "--server"), p)
+            return httpd, None
+        except OSError:
+            other = running_connector(p)
+            if other is not None and other == (name or ""):
+                return None, "http://127.0.0.1:%d" % p       # this profile is already up there
+            if a.port:
+                raise
+    raise OSError("no free port in %d-%d" % (port, port + 19))
 
 
 def serve(a, remote, tunnel=None, name=None):
@@ -626,21 +653,22 @@ def serve(a, remote, tunnel=None, name=None):
         log.error("refusing to start:\n  - %s", "\n  - ".join(problems))
         return 2
     try:
-        httpd = make_proxy(remote, a.host, a.port, name,
-                           hint=" (is the VPN connected?)" if tunnel else "")
+        httpd, running = listen(a, remote, name, " (is the VPN connected?)" if tunnel else "")
     except OSError as e:
-        if already_running(a.port):
-            url = "http://127.0.0.1:%d" % a.port
-            print("an expcode connector is already running at %s%s" % (
-                url, "; opening it" if not a.no_browser else ""))
-            if not a.no_browser:
-                webbrowser.open(url)
-            return 0
-        log.error("cannot listen on %s:%d: %s (another program has it: --port N)", a.host, a.port, e)
+        other = running_connector(a.port) if a.port else None
+        log.error("cannot listen on %s:%s: %s%s", a.host, a.port or DEFAULT_PORT, e,
+                  " (the %s connector has it: pick another --port)" % (other or "--server")
+                  if other is not None else " (another program has it: --port N)")
         return 2
     except ValueError as e:
         log.error("%s", e)
         return 2
+    if running is not None:
+        print("the %s connector is already running at %s%s" % (
+            name or "--server", running, "; opening it" if not a.no_browser else ""))
+        if not a.no_browser:
+            webbrowser.open(running)
+        return 0
 
     def on_signal(signum, _frame):
         threading.Thread(target=httpd.shutdown, daemon=True).start()
@@ -682,8 +710,9 @@ def parse(argv):
     ap.add_argument("--token-file", default=os.environ.get("EXPCODE_TOKEN_FILE"),
                     help="your token, in a file only you can read")
     ap.add_argument("--host", default="127.0.0.1", help="loopback only (default 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT,
-                    help="the page's port (default %d)" % DEFAULT_PORT)
+    ap.add_argument("--port", type=int, default=None,
+                    help="the page's port (default %d, or the next free one when another "
+                         "profile's connector has it)" % DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser")
     ap.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return ap.parse_args(argv)

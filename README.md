@@ -9,8 +9,8 @@ only) and SSH access to the server's host. Nothing else: the page comes from the
 The server's admin sends you a token and the host to use. Then:
 
 ```sh
-git clone https://github.com/expedera-sg/expcode_public_client.git
-cd expcode_public_client
+git clone https://github.com/alnah005/expcode_client.git
+cd expcode_client
 ./client.sh --setup NAME --ssh you@host
 ```
 

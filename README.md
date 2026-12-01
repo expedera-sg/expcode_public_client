@@ -9,8 +9,8 @@ only) and SSH access to the server's host. Nothing else: the page comes from the
 The server's admin sends you a token and the host to use. Then:
 
 ```sh
-git clone https://github.com/alnah005/expcode_client.git
-cd expcode_client
+git clone https://github.com/expedera-sg/expcode_public_client.git
+cd expcode_public_client
 ./client.sh --setup NAME --ssh you@host
 ```
 
@@ -28,7 +28,15 @@ stops working, and changes nothing that's already right.
 
 It opens an SSH tunnel to the server and your browser at http://127.0.0.1:8766. Ctrl-C quits
 and closes the tunnel. If the tunnel drops (say the VPN reconnects), it re-opens it by itself.
-If a connector is already running, it opens that one instead.
+
+Starting a connector stops any that are already running (other servers or accounts too, with
+their tunnels), once the new one has reached its server, so there is only ever one. To run two
+side by side, say to compare two accounts, add `--keep-others`: the second takes the next free
+port.
+
+```sh
+./client.sh --stop      # stop every connector running on this machine
+```
 
 ## Update
 

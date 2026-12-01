@@ -3,6 +3,11 @@
     ./client.sh --setup NAME --ssh you@host    once: check SSH, store your token, save NAME
     ./client.sh NAME                           every day: tunnel, browser; Ctrl-C quits
     ./client.sh --server URL --token-file F    no profile: a server you can reach directly
+    ./client.sh --stop                         stop every connector running on this machine
+
+Starting a connector stops the ones already running (any profile, and their SSH tunnels) once
+it has reached its server, so the newest is the only one; --keep-others runs it beside them
+instead, on the next free port.
 
 It holds no page of its own. Everything (the page, the API, run results) comes from the server,
 with `Authorization: Bearer <your token>` added, so you get exactly what your account is meant
@@ -440,6 +445,115 @@ class Tunnel(object):
                 p.kill()
 
 
+# ------------------------------------------------------------- housekeeping
+#: How a connector's own SSH tunnel looks in `ps` (Tunnel._spawn): specific enough that no other
+#: ssh of the user's matches.
+TUNNEL_SIGNATURE = "-o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 " \
+                   "-o ServerAliveInterval=20"
+
+
+def _processes():
+    """[(pid, ppid, command)] of this user's processes."""
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,ppid=,command=", "-U", str(os.getuid())],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    procs = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            procs.append((int(parts[0]), int(parts[1]), parts[2]))
+    return procs
+
+
+def connectors(match=None):
+    """[(pid, profile or None, command)] of the expcode connectors running for this user, this
+    one excepted: any version, started through client.sh or directly. `match` (a substring of
+    the command line) narrows it (the tests' stand-ins)."""
+    me = {os.getpid(), os.getppid()}
+    out = []
+    for pid, _, cmd in _processes():
+        if pid in me or (match is not None and match not in cmd):
+            continue
+        args = _connector_args(cmd)
+        if args is None or "--stop" in args or "--setup" in args:
+            continue
+        name = next((x for x in args if not x.startswith("-")), None)
+        out.append((pid, name, cmd))
+    return out
+
+
+def _connector_args(cmd):
+    """The arguments after expcode_client.py if `cmd` is a Python interpreter running it (and not,
+    say, a shell whose command line mentions it), else None."""
+    words = cmd.split()
+    if not words or not os.path.basename(words[0]).lower().startswith("python"):
+        return None
+    i = 1
+    while i < len(words) and words[i].startswith("-"):              # python3 -u -X ... script
+        i += 1
+    if i >= len(words) or os.path.basename(words[i]) != "expcode_client.py":
+        return None
+    return words[i + 1:]
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_connectors(grace=5.0, match=None):
+    """Stop every other connector (SIGTERM: each closes its own tunnel; SIGKILL after `grace`
+    seconds), then any tunnel a killed one left behind. -> [(pid, profile)] stopped."""
+    found = connectors(match)
+    for pid, _, _ in found:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + grace
+    while time.time() < end and any(_alive(pid) for pid, _, _ in found):
+        time.sleep(0.1)
+    for pid, _, _ in found:
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    # a tunnel whose connector is gone (killed hard, or an old version): ours by its signature
+    live = {pid for pid, _, _ in _processes()}
+    mine, gone = os.getpid(), {p for p, _, _ in found}
+    strays = [pid for pid, ppid, cmd in _processes()
+              if cmd.startswith("ssh ") and TUNNEL_SIGNATURE in cmd and ppid != mine and
+              (ppid == 1 or ppid not in live or ppid in gone)]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in strays:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.time() + 2
+        while time.time() < end and any(_alive(pid) for pid in strays):
+            time.sleep(0.1)
+        strays = [pid for pid in strays if _alive(pid)]
+        if not strays:
+            break
+    return [(pid, name) for pid, name, _ in found]
+
+
+def say_stopped(stopped):
+    if stopped:
+        names = ", ".join(sorted({n or "--server" for _, n in stopped}))
+        log.info("stopped %d running connector%s (%s)", len(stopped),
+                 "" if len(stopped) == 1 else "s", names)
+
+
 # -------------------------------------------------------------------- profiles
 def home():
     return os.path.expanduser(os.environ.get("EXPCODE_CLIENT_HOME") or "~/.config/expcode-client")
@@ -652,6 +766,9 @@ def serve(a, remote, tunnel=None, name=None):
             problems[0] += ": run ./client.sh --setup %s again" % name
         log.error("refusing to start:\n  - %s", "\n  - ".join(problems))
         return 2
+    if not getattr(a, "keep_others", False):
+        # only now: a connector that can't reach its server leaves the running ones alone
+        say_stopped(stop_connectors())
     try:
         httpd, running = listen(a, remote, name, " (is the VPN connected?)" if tunnel else "")
     except OSError as e:
@@ -714,6 +831,11 @@ def parse(argv):
                     help="the page's port (default %d, or the next free one when another "
                          "profile's connector has it)" % DEFAULT_PORT)
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser")
+    ap.add_argument("--stop", action="store_true",
+                    help="stop every expcode connector running on this machine, and exit")
+    ap.add_argument("--keep-others", action="store_true",
+                    help="leave the connectors already running alone (by default starting one "
+                         "stops them), e.g. to compare two accounts side by side")
     ap.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return ap.parse_args(argv)
 
@@ -722,6 +844,12 @@ def main(argv=None):
     a = parse(sys.argv[1:] if argv is None else argv)
     logging.basicConfig(level=a.log_level, format="%(asctime)s %(levelname)-7s %(message)s",
                         datefmt="%H:%M:%S")
+    if a.stop:
+        stopped = stop_connectors()
+        print("stopped %d connector%s%s" % (len(stopped), "" if len(stopped) == 1 else "s",
+              (": " + ", ".join(sorted({n or "--server" for _, n in stopped}))) if stopped else
+              " (none was running)"))
+        return 0
     if a.setup:
         return setup(a)
 

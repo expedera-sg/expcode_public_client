@@ -251,8 +251,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._guard(self._get)
 
+    # Every method the page sends is forwarded: POST, PATCH (renames, a file's settings) and
+    # DELETE (Delete… and the Trash, expcode#102). Without a do_<METHOD> BaseHTTPRequestHandler
+    # answers 501 "Unsupported method" itself and the server never sees the request.
     def do_POST(self):
         self._guard(self._post)
+
+    do_PUT = do_PATCH = do_DELETE = do_POST
 
     def _guard(self, fn):
         if not self.host_ok():
@@ -285,6 +290,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.forward(u)
 
     def _post(self, u):
+        """A state-changing request (POST, PUT, PATCH, DELETE): same-origin only."""
         p = u.path
         if not self.same_origin():
             return self.error(403, "cross-origin request refused")
@@ -301,7 +307,11 @@ class Handler(BaseHTTPRequestHandler):
                            % (e, self.app.hint))
 
     def forward(self, u):
-        body = self.body() if self.command == "POST" else None
+        body = None
+        if self.command not in ("GET", "HEAD"):
+            body = self.body()
+            if not body and self.command != "POST":
+                body = None             # a DELETE with no body is sent without one
         path = u.path + ("?" + u.query if u.query else "")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip() or None
         try:

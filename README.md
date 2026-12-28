@@ -57,6 +57,22 @@ Your token is in `~/.config/expcode-client/NAME.token` (only you can read it). D
 anyone with it can run code on the server as you. To stop using a server, delete `NAME.json`
 and `NAME.token` there.
 
+## expcode on explatform
+
+When expcode runs as an app on explatform, set it up against the platform instead:
+
+```sh
+./client.sh --setup NAME --ssh you@host --explatform
+```
+
+`--explatform` points the tunnel at the platform's port (8790; `--remote-port N` for another).
+Setup recognises explatform by itself and uses expcode's path there (`/apps/expcode`). The token
+is your platform personal token: sign in to the platform once (your admin gives you an account),
+make one on your Account page, and paste it when setup asks. If setup says your account has no
+access to expcode, ask the platform's admin to grant it.
+
+Everything else is the same: `./client.sh NAME` opens the page, with the platform's top bar.
+
 ## How it works
 
 The connector listens on 127.0.0.1 only and passes your browser's requests to the server, adding

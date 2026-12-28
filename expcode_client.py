@@ -3,6 +3,9 @@
     ./client.sh --setup NAME --ssh you@host    once: check SSH, store your token, save NAME
     ./client.sh NAME                           every day: tunnel, browser; Ctrl-C quits
     ./client.sh --server URL --token-file F    no profile: a server you can reach directly
+    ./client.sh --setup NAME --ssh you@host --explatform
+                                               expcode as an app on explatform (port 8790,
+                                               /apps/expcode, a platform personal token)
     ./client.sh --stop                         stop every connector running on this machine
 
 Starting a connector stops the ones already running (any profile, and their SSH tunnels) once
@@ -23,6 +26,15 @@ Profiles live in ~/.config/expcode-client/ (EXPCODE_CLIENT_HOME): NAME.json (whe
 is) and NAME.token (your token, mode 600). `--setup` can be run any number of times: it checks
 everything again, asks for a token only when it has none that the server accepts, and writes a
 file only when its content changes (atomically: an interrupted setup leaves the old one).
+
+EXPCODE ON EXPLATFORM. When expcode runs as an app on explatform, the server is the platform's
+gateway and expcode lives under an app path (/apps/expcode): the profile's "path". `--setup`
+finds it by itself (the gateway's /healthz says it is explatform); `--explatform` also makes the
+remote port default to the platform's (8790). The token is the person's platform personal token
+(their Account page). Requests already under the app path are forwarded as they are (the page
+writes its links with the prefix); the platform's own files the page needs (/shell.js,
+/static/, /api/shell, /api/me, /files/ for signed visualizer links, /account, /admin) go to the
+gateway's root; everything else is sent under the app path.
 
 Standard library only; Python 3.9+.
 """
@@ -49,6 +61,10 @@ log = logging.getLogger("expcode.client")
 PREFIX = "/api/v1"
 DEFAULT_PORT = 8766
 REMOTE_PORT = 8765
+PLATFORM_PORT = 8790                #: explatform's gateway (--explatform)
+APP_PATH = "/apps/expcode"          #: expcode's path on explatform
+#: On explatform: the platform's own paths the page needs, forwarded to the gateway's root.
+PLATFORM_ROOT = ("/shell.js", "/static/", "/api/shell", "/api/me", "/files/", "/account", "/admin")
 TIMEOUT = 60
 MAX_BODY = 1024 * 1024
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -120,9 +136,24 @@ class Remote(object):
         if c is not None:
             c.close()
 
-    def request(self, method, path, body=None, content_type=None):
-        """-> (status, headers, body bytes). Raises OSError / HTTPException when the server
-        cannot be reached. A GET is retried once on a connection that went stale."""
+    def target(self, path):
+        """The path to send for one the browser asked for. Standalone (no app path): as is.
+        On explatform: already under the app path (the page's own links) or one of the
+        platform's paths -> as is (the gateway's root); anything else -> under the app path."""
+        if not self.base:
+            return path
+        bare = path.split("?", 1)[0]
+        if bare == self.base or bare.startswith(self.base + "/"):
+            return path
+        if any(bare == r or (r.endswith("/") and bare.startswith(r)) or bare == r.rstrip("/")
+               or bare.startswith(r + "?") for r in PLATFORM_ROOT):
+            return path
+        return self.base + path
+
+    def request(self, method, path, body=None, content_type=None, raw=False):
+        """-> (status, headers, body bytes). `path` goes under the app path unless `raw` (a path
+        from the gateway's root). Raises OSError / HTTPException when the server cannot be
+        reached. A GET is retried once on a connection that went stale."""
         headers = {"Host": self.netloc, "Accept": "application/json, text/plain, */*",
                    "User-Agent": "expcode-client"}
         if self.token:
@@ -132,7 +163,7 @@ class Remote(object):
         for attempt in (0, 1):
             c = self._conn()
             try:
-                c.request(method, self.base + path, body=body, headers=headers)
+                c.request(method, path if raw else self.base + path, body=body, headers=headers)
                 r = c.getresponse()
                 data = r.read()
                 if r.getheader("Connection", "").lower() == "close":
@@ -151,21 +182,44 @@ class Remote(object):
             return st, None
 
 
+def is_platform(health):
+    """explatform's /healthz (not expcode's): it reports its database and scheduler."""
+    return isinstance(health, dict) and "db" in health and "scheduler" in health
+
+
+def root_health(remote):
+    """The /healthz at the server's root (the gateway's on explatform) -> (status, json or None)."""
+    st, _, data = remote.request("GET", "/healthz", raw=True)
+    try:
+        return st, json.loads(data)
+    except ValueError:
+        return st, None
+
+
 def check_server(remote):
     """Reach the server and sign in with the token. -> ([problems], session dict or None)."""
     try:
-        st, _, _ = remote.request("GET", "/healthz")
+        if remote.base:             # on explatform: the gateway's health, unauthenticated
+            st, js = root_health(remote)
+            if st != 200 or not is_platform(js):
+                return ["%s answered %s at /healthz: is that explatform (its gateway port, e.g. "
+                        "%d)?" % (remote.url, st, PLATFORM_PORT)], None
+        else:
+            st, _, _ = remote.request("GET", "/healthz")
+            if st != 200:
+                return ["%s/healthz answered %s: is that an expcode server?" % (remote.url, st)], None
     except (OSError, http.client.HTTPException) as e:
         return ["cannot reach %s: %s" % (remote.url, e)], None
-    if st != 200:
-        return ["%s/healthz answered %s: is that an expcode server?" % (remote.url, st)], None
     try:
         st, js = remote.json(PREFIX + "/session")
     except (OSError, http.client.HTTPException) as e:
         return ["cannot reach %s: %s" % (remote.url, e)], None
-    if st == 401:
+    if st == 401 or (remote.base and not remote.token and st in (302, 303, 404)):
         return ["the server refused the token" if remote.token else
                 "the server asks for a token"], None
+    if st == 404 and remote.base:   # the platform answers 404 for an app you have no role on
+        return ["your platform account has no access to expcode (or the token is not a platform "
+                "personal token): ask the platform's admin to grant it"], None
     if st == 404:
         return ["%s has no %s: it is an older expcode; tell its admin" % (remote.url, PREFIX)], None
     if st != 200 or not isinstance(js, dict):
@@ -275,13 +329,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                                        # noqa: BLE001
                 self.close_connection = True
 
+    def _rel(self, p):
+        """The path without the app path (on explatform the page asks with the prefix)."""
+        base = self.app.remote.base
+        return p[len(base):] or "/" if base and (p == base or p.startswith(base + "/")) else p
+
     def _get(self, u):
         p, app = u.path, self.app
         if p == "/healthz":
             return self.send(200, {"ok": True, "client": True, "name": app.name})
-        if p == PREFIX + "/session":
+        if self._rel(p) == PREFIX + "/session":
             # signed in by the connector's token: the page shows no Sign out
-            st, js = self._remote_json(p)
+            st, js = self._remote_json(PREFIX + "/session")
             if st != 200 or not isinstance(js, dict):
                 msg = ((js or {}).get("error") or {}).get("message") if isinstance(js, dict) else None
                 return self.error(st if st >= 400 else 502, msg or "the server refused")
@@ -294,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         if not self.same_origin():
             return self.error(403, "cross-origin request refused")
-        if p in ("/login", "/logout"):
+        if self._rel(p) in ("/login", "/logout") or p in ("/login", "/logout"):
             self.body()
             return self.redirect("/")
         return self.forward(u)
@@ -312,10 +371,10 @@ class Handler(BaseHTTPRequestHandler):
             body = self.body()
             if not body and self.command != "POST":
                 body = None             # a DELETE with no body is sent without one
-        path = u.path + ("?" + u.query if u.query else "")
+        path = self.app.remote.target(u.path + ("?" + u.query if u.query else ""))
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip() or None
         try:
-            st, h, data = self.app.remote.request(self.command, path, body, ctype)
+            st, h, data = self.app.remote.request(self.command, path, body, ctype, raw=True)
         except (OSError, http.client.HTTPException) as e:
             log.warning("%s %s: %s", self.command, u.path, e)
             raise ApiError(502, "the expcode server did not answer (%s)%s" % (e, self.app.hint))
@@ -624,7 +683,7 @@ def connect(prof):
     if prof.get("ssh"):
         t = Tunnel(prof["ssh"], int(prof.get("remote_port") or REMOTE_PORT))
         t.open()
-        return Remote("http://127.0.0.1:%d" % t.port), t
+        return Remote("http://127.0.0.1:%d%s" % (t.port, prof.get("path") or "")), t
     return Remote(prof["server"]), None
 
 
@@ -645,12 +704,15 @@ def setup(a):
             old = json.load(f)
     except (OSError, ValueError):
         pass
-    prof = {"ssh": None, "server": None, "remote_port": REMOTE_PORT}
+    default_port = PLATFORM_PORT if a.explatform else REMOTE_PORT
+    prof = {"ssh": None, "server": None, "remote_port": default_port,
+            "path": a.app_path if a.app_path is not None else old.get("path", "")}
     if a.server:
         prof["server"] = a.server
     elif a.ssh or old.get("ssh") or not old.get("server"):
         prof["ssh"] = a.ssh or old.get("ssh") or name
-        prof["remote_port"] = a.remote_port or old.get("remote_port") or REMOTE_PORT
+        prof["remote_port"] = (a.remote_port or (PLATFORM_PORT if a.explatform else None)
+                               or old.get("remote_port") or REMOTE_PORT)
     else:
         prof["server"] = old["server"]
     print("Setting up %s (%s)%s" % (name, "ssh " + prof["ssh"] if prof["ssh"] else prof["server"],
@@ -663,7 +725,17 @@ def setup(a):
         return 2
     try:
         say(True, "reached the server" + (" through SSH as %s" % prof["ssh"] if tunnel else ""))
-        problems, _ = check_server(remote)
+        if prof["ssh"] and a.app_path is None and not remote.base:
+            try:                    # explatform's gateway? then expcode is under its app path
+                st, js = root_health(remote)
+            except (OSError, http.client.HTTPException):
+                st, js = None, None
+            if st == 200 and is_platform(js):
+                prof["path"] = APP_PATH
+                remote.base = APP_PATH
+                remote.url += APP_PATH
+                say(True, "it is explatform: expcode is at %s (sign in with your platform "
+                    "personal token, from its Account page)" % APP_PATH)
         if problems and not problems[0].startswith("the server asks for a token"):
             say(False, problems[0])
             return 2
@@ -712,7 +784,8 @@ def ask_token(a, accepted):
     elif not sys.stdin.isatty():
         sources = [lambda: sys.stdin.readline().strip()]
     else:
-        print("  Paste the token your server's admin sent you (it isn't shown as you type).")
+        print("  Paste your token (it isn't shown as you type): the one your server's admin sent "
+              "you,\n  or on explatform a personal token you made on its Account page.")
         sources = [lambda: getpass.getpass("  token: ").strip()] * 3
     for get in sources:
         try:
@@ -830,6 +903,12 @@ def parse(argv):
                     help="with --setup: reach the server through SSH to HOST (default: NAME)")
     ap.add_argument("--remote-port", type=int,
                     help="with --ssh: the server's port on that host (default %d)" % REMOTE_PORT)
+    ap.add_argument("--explatform", action="store_true",
+                    help="with --setup: expcode runs as an app on explatform (remote port "
+                         "default %d, app path %s; found by itself otherwise)" % (PLATFORM_PORT, APP_PATH))
+    ap.add_argument("--app-path", metavar="PATH",
+                    help="with --setup: expcode's path on the server (explatform: %s; '' for "
+                         "a standalone expcode)" % APP_PATH)
     ap.add_argument("--new-token", action="store_true",
                     help="with --setup: ask for a token even if the saved one works")
     ap.add_argument("--server", default=os.environ.get("EXPCODE_SERVER"),
